@@ -16,6 +16,11 @@ plugin.
   `{ "decision": "allow" | "deny", "reason"?, "modified_arguments"?, "modified_result"? }`.
 - First `deny` short-circuits the chain (HTTP 403, code `-32050`). Mutations
   accumulate when `allow_mutation: true`.
+- `modified_result` replaces the whole tool result. A backend's JSON answer is
+  in it twice, as `structuredContent` and as the text of a `content` block, and
+  other text can repeat parts of it. A service that redacts must change each
+  place. When it changes only `structuredContent`, the gateway corrects a text
+  block that is an exact JSON copy, and no other text.
 - `on_error` decides behaviour when a service errors/times out: `deny`
   (fail-closed, default, HTTP 503) or `allow` (fail-open, continue).
 - DNS-rebinding guard rejects responses from private/loopback IPs unless

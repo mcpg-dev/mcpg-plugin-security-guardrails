@@ -351,10 +351,15 @@ impl CompiledHook {
             .map_err(|e| anyhow::anyhow!("CEL variable error: {e}"))?;
         match program.execute(&cel_ctx) {
             Ok(cel::Value::Bool(b)) => Ok(b),
-            Ok(other) => Err(anyhow::anyhow!(
-                "trigger_cel must evaluate to bool, got {other:?}"
+            // The CEL library quotes values, and with `on_error: deny` the
+            // text goes to the caller.
+            Ok(_) => Err(anyhow::anyhow!("trigger_cel: its result is not a boolean")),
+            Err(cel::ExecutionError::NoSuchKey(_)) => Err(anyhow::anyhow!(
+                "trigger_cel: a value that it reads is missing"
             )),
-            Err(e) => Err(anyhow::anyhow!("trigger_cel evaluation error: {e}")),
+            Err(_) => Err(anyhow::anyhow!(
+                "trigger_cel: it has no result for this call"
+            )),
         }
     }
 }
@@ -478,10 +483,12 @@ impl GuardrailsGatePlugin {
             builder = builder.header(key.as_str(), value.as_str());
         }
 
+        // With `on_error: deny` the text goes to the caller, so it never names
+        // the address of the service: that can hold a key.
         let response = builder
             .json(request)
             .send()
-            .map_err(|e| anyhow::anyhow!("HTTP request failed: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("HTTP request failed: {}", e.without_url()))?;
 
         // Security: DNS rebinding guard — reject responses from private IPs.
         mcpg_plugin_protocol::security::check_response_remote_addr(
@@ -497,7 +504,7 @@ impl GuardrailsGatePlugin {
 
         let bytes = response
             .bytes()
-            .map_err(|e| anyhow::anyhow!("failed to read response body: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("failed to read response body: {}", e.without_url()))?;
         if bytes.len() > max_bytes {
             return Err(anyhow::anyhow!(
                 "guardrail response exceeded max_response_bytes ({} > {max_bytes})",
@@ -1147,6 +1154,40 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_cel_trigger_does_not_quote_its_source() {
+        for (source, want) in [
+            (
+                "'in-the-source' + 1 == trust_level",
+                "trigger_cel: it has no result for this call",
+            ),
+            (
+                "'in-the-source' + trust_level",
+                "trigger_cel: its result is not a boolean",
+            ),
+            (
+                "{'a': 1}['in-the-source'] == 1",
+                "trigger_cel: a value that it reads is missing",
+            ),
+        ] {
+            let hook = CompiledHook::compile(GuardrailHookConfig {
+                name: "test".into(),
+                url: "http://localhost:8080/scan".into(),
+                timeout_ms: 1000,
+                max_response_bytes: 65536,
+                on_error: GuardrailOnError::Deny,
+                allow_mutation: false,
+                tools: vec![],
+                exclude_tools: vec![],
+                trigger_cel: Some(source.into()),
+                headers: BTreeMap::new(),
+            })
+            .unwrap();
+            let err = hook.evaluate_trigger(&test_ctx()).unwrap_err();
+            assert_eq!(format!("{err:#}"), want, "{source}");
+        }
+    }
+
+    #[test]
     fn cel_trigger_none_always_activates() {
         let hook = CompiledHook::compile(GuardrailHookConfig {
             name: "test".into(),
@@ -1365,7 +1406,7 @@ mod tests {
         let config = GuardrailsPluginConfig {
             pre_execution: vec![GuardrailHookConfig {
                 name: "strict".into(),
-                url: "http://192.0.2.1:1/unreachable".into(),
+                url: "http://127.0.0.1:1/in-the-path?k=in-the-query".into(),
                 timeout_ms: 200,
                 max_response_bytes: 65536,
                 on_error: GuardrailOnError::Deny,
@@ -1386,7 +1427,11 @@ mod tests {
             None,
             &serde_json::json!({}),
         );
-        assert!(!decision.is_allow());
+        let GateDecision::Deny { message, .. } = decision else {
+            panic!("expected a refusal, got: {decision:?}");
+        };
+        assert!(message.contains("'strict' service error"), "{message}");
+        assert!(!message.contains("in-the-"), "{message}");
     }
 
     #[test]
